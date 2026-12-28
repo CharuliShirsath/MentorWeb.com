@@ -249,8 +249,25 @@ function settings(main) {
   });
   const versions = el('div', { className: 'panel' }, el('h2', {}, 'Earlier versions'),
     el('p', { className: 'help' }, 'A copy is kept each time you save, up to 30. Restoring one changes all website content back to that moment. Applications are not affected.'));
+  const pick = el('input', { type: 'file', accept: '.json', hidden: true, 'aria-label': 'Website copy' });
+  const upload = button('Upload a copy', () => pick.click());
+  pick.addEventListener('change', guard(async () => {
+    const file = pick.files[0];
+    if (!file || !confirm('Replace all content on this website with the content in this file?')) { pick.value = ''; return; }
+    upload.disabled = true;
+    upload.textContent = 'Uploading…';
+    try {
+      await call('POST', 'import', null, file);
+      state = await call('GET', 'state');
+      show('settings', true);
+      toast('Done. Your website now has the content from that file.');
+    } finally { pick.value = ''; upload.disabled = false; upload.textContent = 'Upload a copy'; }
+  }));
+  const copy = el('div', { className: 'panel' }, el('h2', {}, 'Copy your website'),
+    el('p', { className: 'help' }, 'Download all content and photos as one file, to keep as a backup or to upload to your website on another server. It does not include applications or your password.'),
+    el('div', { className: 'row' }, el('a', { className: 'button', href: '/api/export' }, 'Download a copy'), upload, pick));
   main.append(el('div', { className: 'bar' }, el('h1', {}, 'Password and versions')),
-    el('form', { className: 'panel', onsubmit }, el('h2', {}, 'Change password'), nowField, nextField, el('div', {}, el('button', { className: 'primary' }, 'Change password'))), versions);
+    el('form', { className: 'panel', onsubmit }, el('h2', {}, 'Change password'), nowField, nextField, el('div', {}, el('button', { className: 'primary' }, 'Change password'))), copy, versions);
   guard(async () => {
     const all = await call('GET', 'backups');
     if (!all.length) versions.append(el('p', {}, 'None yet.'));

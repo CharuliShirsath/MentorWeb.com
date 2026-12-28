@@ -1,10 +1,18 @@
 'use strict';
 const http = require('http'), fs = require('fs'), path = require('path'), crypto = require('crypto');
-const store = require('./lib/store'), schema = require('./lib/schema'), views = require('./lib/views');
+let store, schema, views;
+try {
+  store = require('./lib/store'); schema = require('./lib/schema'); views = require('./lib/views');
+} catch (e) {
+  if (!e.status) throw e;
+  console.error(`\n  Cannot start: ${e.message}\n`);
+  process.exit(1);
+}
 
-const PORT = process.env.PORT || 3000, HOST = process.env.HOST || '127.0.0.1', PROXY = process.env.TRUST_PROXY === '1';
+const PORT = process.env.PORT || 3000, RENDER = !!process.env.RENDER;
+const HOST = process.env.HOST || (RENDER ? '0.0.0.0' : '127.0.0.1'), PROXY = RENDER || process.env.TRUST_PROXY === '1';
 const PUBLIC = path.join(__dirname, 'public');
-const MAX_UPLOAD = 10 * 1024 * 1024, SESSION = 12 * 3600e3, STATUSES = ['New', 'Contacted', 'Matched', 'Closed'];
+const MAX_UPLOAD = 5 * 1024 * 1024, MAX_IMPORT = 40 * 1024 * 1024, SESSION = 12 * 3600e3, STATUSES = ['New', 'Contacted', 'Matched', 'Closed'];
 const TYPES = { css: 'text/css; charset=utf-8', js: 'text/javascript; charset=utf-8', html: 'text/html; charset=utf-8', jpg: 'image/jpeg', png: 'image/png', webp: 'image/webp', gif: 'image/gif', pdf: 'application/pdf' };
 const CSP = "default-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
@@ -33,13 +41,13 @@ function body(req, max) {
       if (size <= max) parts.push(d);
       else if (size > max * 4) req.destroy();
     });
-    req.on('end', () => (size > max ? no(fail(413, 'That is too large. The limit for files is 10 MB.')) : ok(Buffer.concat(parts))));
+    req.on('end', () => (size > max ? no(fail(413, `That is too large. The limit is ${Math.floor(max / 1024 / 1024) || 1} MB.`)) : ok(Buffer.concat(parts))));
     req.on('error', no);
     req.on('close', () => no(fail(400, 'Request ended early.')));
   });
 }
-async function json(req) {
-  const text = (await body(req, 5e6)).toString();
+async function json(req, max = 5e6) {
+  const text = (await body(req, max)).toString();
   try { return JSON.parse(text) || {}; } catch { throw fail(400, 'Could not read that request.'); }
 }
 // The real file contents decide the type, not the file name.
@@ -96,7 +104,7 @@ async function submit(req, res, kind, ip) {
     const r = views[kind]({ values, errors, status });
     return send(res, r.status, r.body);
   }
-  store.inbox.add({ kind: joining ? 'Application' : 'Message', ...values });
+  await store.inbox.add({ kind: joining ? 'Application' : 'Message', ...values });
   done();
 }
 
@@ -120,40 +128,62 @@ async function api(req, res, route, ip) {
   if (!(sessions.get(sid) > Date.now())) throw fail(401, 'Please log in.');
   switch (action) {
     case 'GET state':
+      await store.reload();
       return reply(res, { schema, content: store.content, messages: store.inbox.all(), statuses: STATUSES, firstLogin: fs.existsSync(store.FIRST) });
     case 'GET backups':
       return reply(res, store.backups());
     case 'GET messages.csv':
       return send(res, 200, csv(), { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': 'attachment; filename="applications.csv"' });
     case 'PUT content': {
-      const v = store.save(arg, (await json(req)).value);
+      const v = await store.save(arg, (await json(req)).value);
       if (!v) throw fail(404, 'Unknown section.');
       return reply(res, v);
     }
     case 'POST restore':
-      if (!store.restore((await json(req)).name)) throw fail(404, 'That version no longer exists.');
+      if (!await store.restore((await json(req)).name)) throw fail(404, 'That version no longer exists.');
       return reply(res, { ok: true });
+    // One file holding all website content and its photos, to back up or to move to another server.
+    case 'GET export': {
+      const text = JSON.stringify(store.content), files = {};
+      for (const [, f] of text.matchAll(/"\/uploads\/([a-z0-9]+\.[a-z]+)"/g)) {
+        await store.fetchFile(f);
+        const at = path.join(store.UPLOADS, f);
+        if (fs.existsSync(at)) files[f] = fs.readFileSync(at).toString('base64');
+      }
+      return send(res, 200, JSON.stringify({ kind: 'website-copy', content: store.content, files }), { 'Content-Type': 'application/json', 'Content-Disposition': 'attachment; filename="website-copy.json"' });
+    }
+    case 'POST import': {
+      const d = await json(req, MAX_IMPORT);
+      if (d.kind !== 'website-copy' || !d.content || typeof d.content !== 'object') throw fail(400, 'That is not a website copy. Choose the website-copy.json file.');
+      for (const [f, data] of Object.entries(d.files || {})) {
+        const b = Buffer.from(String(data), 'base64');
+        if (!store.isFileName(f) || sniff(b) !== f.split('.').pop()) throw fail(400, 'That copy contains a file that is not a photo or PDF.');
+        await store.saveFile(f, b);
+      }
+      await store.importContent(d.content);
+      return reply(res, { ok: true });
+    }
     case 'POST upload': {
       const b = await body(req, MAX_UPLOAD), type = sniff(b), wantPdf = arg === 'file';
       if (!type || (type === 'pdf') !== wantPdf) throw fail(415, wantPdf ? 'Choose a PDF file.' : 'Choose a JPG, PNG, WebP or GIF photo.');
       const f = `${crypto.randomBytes(12).toString('hex')}.${type}`;
-      fs.writeFileSync(path.join(store.UPLOADS, f), b);
+      await store.saveFile(f, b);
       return reply(res, { url: '/uploads/' + f });
     }
     case 'PUT messages': {
       const { status } = await json(req);
-      if (!STATUSES.includes(status) || !store.inbox.status(arg, status)) throw fail(404, 'That entry no longer exists.');
+      if (!STATUSES.includes(status) || !await store.inbox.status(arg, status)) throw fail(404, 'That entry no longer exists.');
       return reply(res, { ok: true });
     }
     case 'DELETE messages':
-      store.inbox.remove(arg);
+      await store.inbox.remove(arg);
       return reply(res, { ok: true });
     case 'POST password': {
       const { current, next } = await json(req);
       if (limited('password' + ip, 10, 900e3)) throw fail(429, 'Too many attempts. Try again in 15 minutes.');
       if (!store.checkPassword(current)) throw fail(400, 'Your current password is not right.');
       if (typeof next !== 'string' || next.length < 10) throw fail(400, 'Use at least 10 characters for the new password.');
-      store.setPassword(next);
+      await store.setPassword(next);
       for (const k of sessions.keys()) if (k !== sid) sessions.delete(k);
       return reply(res, { ok: true });
     }
@@ -174,12 +204,14 @@ const server = http.createServer(async (req, res) => {
     let u;
     try { u = new URL(req.url, 'http://x'); p = decodeURIComponent(u.pathname); } catch { throw fail(400, 'Bad address.'); }
     p = p.replace(/\/+$/, '') || '/';
-    const ip = PROXY ? (req.headers['x-forwarded-for'] || '').split(',').at(-1).trim() : req.socket.remoteAddress;
+    // Render's front door (Cloudflare) puts the visitor's address in cf-connecting-ip.
+    const ip = PROXY ? (RENDER && req.headers['cf-connecting-ip']) || (req.headers['x-forwarded-for'] || '').split(',').at(-1).trim() : req.socket.remoteAddress;
     if (p.startsWith('/api/')) return await api(req, res, p.slice(5), ip);
     const form = p === '/join' || p === '/contact';
     if (form && req.method === 'POST') return await submit(req, res, p.slice(1), ip);
     if (req.method !== 'GET' && req.method !== 'HEAD') throw fail(405, 'Not allowed.');
     if (p.startsWith('/public/')) return serve(res, PUBLIC, p.slice(8), 'no-cache');
+    if (p.startsWith('/uploads/')) await store.fetchFile(p.slice(9));
     if (p.startsWith('/uploads/')) return serve(res, store.UPLOADS, p.slice(9), 'public, max-age=31536000, immutable');
     if (p === '/admin') return serve(res, PUBLIC, 'admin.html', 'no-store');
     const r = form && u.searchParams.has('sent') ? views[p.slice(1)]({ sent: true, values: {}, errors: {} }) : views.page(p);
@@ -196,8 +228,19 @@ server.on('error', (e) => {
   console.error(e.code === 'EADDRINUSE' ? `Port ${PORT} is already in use. The website may already be running.` : e);
   process.exit(1);
 });
-server.listen(PORT, HOST, () => {
+async function start() {
+  for (let tries = 1; ; tries++) {
+    try { await store.init(); break; } catch (e) {
+      console.error(`\n  Cannot start: ${e.message}\n`);
+      if (e.status !== 503 || tries === 3) { process.exitCode = 1; return; }
+      await new Promise((r) => setTimeout(r, 3000));
+    }
+  }
+  server.listen(PORT, HOST, ready);
+}
+function ready() {
   console.log(`\n  Website:     http://localhost:${PORT}\n  Admin panel: http://localhost:${PORT}/admin`);
   if (fs.existsSync(store.FIRST)) console.log(`  First login: the password is in ${store.FIRST}`);
-  console.log('\n  Keep this window open while you use the site.\n');
-});
+  if (!RENDER) console.log('\n  Keep this window open while you use the site.\n');
+}
+start();
